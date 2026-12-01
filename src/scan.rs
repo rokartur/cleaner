@@ -491,11 +491,27 @@ fn elsewhere(app: &Descriptor, locations: &[Location]) -> Vec<FileItem> {
         skip.extend(std::fs::canonicalize(&location.path));
     }
     let mut items = Vec::new();
-    walk_disk(Path::new("/"), disk, &skip, app, &home, &mut items);
+    walk_disk(Path::new("/"), disk, &skip, &|name| elsewhere_match(name, app), "Elsewhere", &home, &mut items);
     items
 }
 
-fn walk_disk(folder: &Path, disk: u64, skip: &HashSet<PathBuf>, app: &Descriptor, home: &Path, items: &mut Vec<FileItem>) {
+/// Files and folders whose name contains `query`, in the home folder or, with `include_system`, on the
+/// whole startup disk. A matched folder is one row, its insides not searched.
+pub fn search(query: &str, include_system: bool) -> Vec<FileItem> {
+    let home = home();
+    let Ok(disk) = std::fs::metadata(&home).map(|meta| meta.dev()) else { return vec![] };
+    let mut skip: HashSet<PathBuf> = DISK_SKIP.iter().map(PathBuf::from).collect();
+    skip.extend(CLOUD_FOLDERS.iter().map(|folder| home.join(folder)));
+    let query = query.to_lowercase();
+    let root = if include_system { Path::new("/") } else { home.as_path() };
+    let mut items = Vec::new();
+    walk_disk(root, disk, &skip, &|name| name.to_lowercase().contains(&query).then_some("name"), "Search Results", &home, &mut items);
+    measure(&mut items);
+    sort(&mut items);
+    items
+}
+
+fn walk_disk(folder: &Path, disk: u64, skip: &HashSet<PathBuf>, matches: &dyn Fn(&str) -> Option<&'static str>, category: &'static str, home: &Path, items: &mut Vec<FileItem>) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -503,10 +519,10 @@ fn walk_disk(folder: &Path, disk: u64, skip: &HashSet<PathBuf>, app: &Descriptor
         if name.starts_with('.') || skip.contains(&path) {
             continue;
         }
-        if let Some(why) = elsewhere_match(&name, app)
+        if let Some(why) = matches(&name)
             && !matcher::is_protected(&path)
         {
-            items.push(FileItem { why, ..FileItem::new(path.clone(), "Elsewhere", !path.starts_with(home), false) });
+            items.push(FileItem { why, ..FileItem::new(path.clone(), category, !path.starts_with(home), false) });
             continue;
         }
         // Only the data volume: the sealed system, other disks, autofs and devices sit on other devices.
@@ -514,7 +530,7 @@ fn walk_disk(folder: &Path, disk: u64, skip: &HashSet<PathBuf>, app: &Descriptor
         let walk_in =
             entry.file_type().is_ok_and(|kind| kind.is_dir()) && path.extension().is_none() && !BUILD_FOLDERS.contains(&name.as_str()) && entry.metadata().is_ok_and(|meta| meta.dev() == disk);
         if walk_in {
-            walk_disk(&path, disk, skip, app, home, items);
+            walk_disk(&path, disk, skip, matches, category, home, items);
         }
     }
 }
@@ -989,6 +1005,24 @@ mod tests {
     }
 
     #[test]
+    fn search_takes_a_matched_folder_whole_and_skips_hidden_entries() {
+        let root = std::env::temp_dir().join(format!("cleaner-search-{}", std::process::id()));
+        for folder in ["docs/Report-old", ".hidden"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["Report.pdf", "notes.txt", "docs/Report-old/report.txt", ".hidden/report.txt"] {
+            std::fs::write(root.join(file), b"").unwrap();
+        }
+        let disk = std::fs::metadata(&root).unwrap().dev();
+        let mut found = Vec::new();
+        walk_disk(&root, disk, &HashSet::new(), &|name| name.to_lowercase().contains("report").then_some("name"), "Search Results", &root, &mut found);
+        let mut paths: Vec<PathBuf> = found.into_iter().map(|item| item.path).collect();
+        paths.sort();
+        assert_eq!(paths, [root.join("Report.pdf"), root.join("docs/Report-old")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn orphan_confidence_follows_ownership() {
         let index = Index::new(&[app("com.spotify.client", "Spotify")]);
         assert_eq!(orphan_confidence("com.spotify.client.plist", "com.spotify.client", false, "Preferences", &index), None);
@@ -1017,7 +1051,8 @@ mod tests {
         }
         let disk = std::fs::metadata(&root).unwrap().dev();
         let mut found = Vec::new();
-        walk_disk(&root, disk, &HashSet::from([root.join("skipped")]), &app("com.spotify.client", "Spotify").descriptor(), &root, &mut found);
+        let spotify = app("com.spotify.client", "Spotify").descriptor();
+        walk_disk(&root, disk, &HashSet::from([root.join("skipped")]), &|name| elsewhere_match(name, &spotify), "Elsewhere", &root, &mut found);
         let mut rows: Vec<_> = found.iter().map(|item| (item.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned(), item.selected)).collect();
         rows.sort();
         assert_eq!(rows, [("Downloads/Spotify.dmg".into(), false), ("opt/vendor/data/com.spotify.client.plist".into(), false)]);
