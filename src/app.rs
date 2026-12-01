@@ -16,6 +16,7 @@ pub enum Page {
     Apps,
     Junk,
     Orphans,
+    Search,
     History,
     Brew(View),
     Settings,
@@ -33,10 +34,11 @@ pub enum View {
 }
 
 /// Sidebar order, which tab walks.
-pub const PAGES: [Page; 11] = [
+pub const PAGES: [Page; 12] = [
     Page::Apps,
     Page::Junk,
     Page::Orphans,
+    Page::Search,
     Page::History,
     Page::Brew(View::Installed),
     Page::Brew(View::Outdated),
@@ -53,6 +55,7 @@ impl Page {
             Page::Apps => "Applications",
             Page::Junk => "System Junk",
             Page::Orphans => "Orphaned Files",
+            Page::Search => "Search",
             Page::History => "Delete History",
             Page::Brew(View::Installed) => "Installed",
             Page::Brew(View::Outdated) => "Outdated",
@@ -126,12 +129,13 @@ impl AppSort {
     }
 }
 
-/// The three file lists: an app's leftovers, junk and orphans.
+/// The file lists: an app's leftovers, junk, orphans and the files a search found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     Leftovers,
     Junk,
     Orphans,
+    Search,
 }
 
 /// A row of a file list: a group header over a run of items with one category and owner, or one item.
@@ -295,6 +299,9 @@ pub struct App {
     pub leftovers: List,
     pub junk: List,
     pub orphans: List,
+    pub found: List,
+    /// The name the Search page looks for; enter runs it.
+    pub query: String,
     pub history: Vec<Entry>,
     pub history_cursor: usize,
     pub confirm: Option<Confirm>,
@@ -328,6 +335,8 @@ impl App {
             leftovers: List::default(),
             junk: List::default(),
             orphans: List::default(),
+            found: List::default(),
+            query: String::new(),
             history: trash::entries(),
             history_cursor: 0,
             confirm: None,
@@ -495,6 +504,7 @@ impl App {
             Target::Leftovers => &self.leftovers,
             Target::Junk => &self.junk,
             Target::Orphans => &self.orphans,
+            Target::Search => &self.found,
         }
     }
 
@@ -503,6 +513,7 @@ impl App {
             Target::Leftovers => &mut self.leftovers,
             Target::Junk => &mut self.junk,
             Target::Orphans => &mut self.orphans,
+            Target::Search => &mut self.found,
         }
     }
 
@@ -512,6 +523,7 @@ impl App {
             Page::Apps if self.opened.is_some() => Some(Target::Leftovers),
             Page::Junk => Some(Target::Junk),
             Page::Orphans => Some(Target::Orphans),
+            Page::Search => Some(Target::Search),
             _ => None,
         }
     }
@@ -587,6 +599,11 @@ impl App {
     }
 
     fn scan(&mut self, target: Target) {
+        let query = self.query.trim().to_owned();
+        if target == Target::Search && query.chars().count() < 2 {
+            self.status = "Type at least 2 letters of a name.".into();
+            return;
+        }
         let include_system = self.include_system;
         let opened = self.opened.clone();
         let installed = self.apps.clone().unwrap_or_default();
@@ -602,6 +619,7 @@ impl App {
                 (Target::Junk, _) => scan::junk(include_system),
                 // Lists apps itself, so it does not wait for the Applications page.
                 (Target::Orphans, _) => scan::orphans(&apps::installed(), include_system),
+                (Target::Search, _) => scan::search(&query, include_system),
             };
             tx.send(Msg::Files(target, generation, items))
         });
@@ -613,7 +631,8 @@ impl App {
             self.brew.picked.clear();
         }
         self.page = page;
-        if let Some(target) = self.target()
+        // Search waits for a query.
+        if let Some(target) = self.target().filter(|target| *target != Target::Search)
             && self.list(target).items.is_none()
             && !self.list(target).scanning
         {
@@ -627,9 +646,10 @@ impl App {
         }
     }
 
-    /// The text being typed: a file list's filter, the app or package filter, the search or a new tap.
+    /// The text being typed: a file search, a file list's filter, the app or package filter, the search or a new tap.
     fn typed_text(&mut self) -> &mut String {
         match (self.page, self.target()) {
+            (Page::Search, _) => &mut self.query,
             (_, Some(target)) => &mut self.list_mut(target).filter,
             (Page::Brew(View::Search), _) => &mut self.brew.query,
             (Page::Brew(View::Taps), _) => &mut self.brew.new_tap,
@@ -674,6 +694,7 @@ impl App {
                 _ => {}
             }
             match (self.page, self.target()) {
+                (Page::Search, _) if key.code == KeyCode::Enter => self.scan(Target::Search),
                 (_, Some(target)) => self.list_mut(target).cursor = 0,
                 (Page::Brew(View::Search), _) if key.code == KeyCode::Enter => self.search_brew(),
                 (Page::Brew(View::Taps), _) if key.code == KeyCode::Enter => self.add_tap(),
@@ -688,8 +709,8 @@ impl App {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Tab => self.show(PAGES[(self.page_index() + 1) % PAGES.len()]),
             KeyCode::BackTab => self.show(PAGES[(self.page_index() + PAGES.len() - 1) % PAGES.len()]),
-            KeyCode::Char(c @ '1'..='5') => self.show(PAGES[c as usize - '1' as usize]),
-            KeyCode::Char('6') => self.show(Page::Settings),
+            KeyCode::Char(c @ '1'..='6') => self.show(PAGES[c as usize - '1' as usize]),
+            KeyCode::Char('7') => self.show(Page::Settings),
             KeyCode::Char('s') if !matches!(self.page, Page::Brew(_) | Page::Settings) => {
                 self.include_system = !self.include_system;
                 self.status = format!("System files {}.", if self.include_system { "included" } else { "excluded" });
@@ -751,6 +772,11 @@ impl App {
     }
 
     fn file_key(&mut self, target: Target, code: KeyCode) {
+        // Before the items check: the Search page has no items until its first search.
+        if code == KeyCode::Char('/') {
+            self.editing_filter = true;
+            return;
+        }
         let leftovers = target == Target::Leftovers;
         let list = self.list_mut(target);
         let deletable = !list.scanning && list.selected().next().is_some();
@@ -792,7 +818,6 @@ impl App {
             return;
         }
         match code {
-            KeyCode::Char('/') => self.editing_filter = true,
             KeyCode::Char(' ') => {
                 match rows.get(list.cursor) {
                     Some(Row::Item(index)) => items[*index].selected = !items[*index].selected,
@@ -1047,6 +1072,7 @@ impl App {
         let origin = match (target, &self.opened) {
             (Target::Leftovers, Some(app)) => app.name.clone(),
             (Target::Orphans, _) => "Orphaned Files".into(),
+            (Target::Search, _) => format!("Search: {}", self.query.trim()),
             _ => "System Junk".into(),
         };
         if let (Target::Leftovers, Some(app)) = (target, &self.opened) {
@@ -1070,7 +1096,7 @@ impl App {
 
     pub fn settle(&mut self, batch: Batch) {
         self.status = trash::finish(batch);
-        for target in [Target::Leftovers, Target::Junk, Target::Orphans] {
+        for target in [Target::Leftovers, Target::Junk, Target::Orphans, Target::Search] {
             let list = self.list_mut(target);
             if let Some(items) = &mut list.items {
                 items.retain(|item| std::fs::symlink_metadata(&item.path).is_ok());

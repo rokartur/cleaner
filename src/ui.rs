@@ -70,6 +70,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         (Page::Apps, "Apps", app.apps.as_ref().map_or(spinner().to_string(), |apps| apps.len().to_string())),
         (Page::Junk, "Junk", summary(Target::Junk)),
         (Page::Orphans, "Orphans", summary(Target::Orphans)),
+        (Page::Search, "Search", summary(Target::Search)),
         (Page::History, "History", app.history.len().to_string()),
     ];
     let mut lines = vec![Line::styled(" Cleaner", BOLD), Line::raw("")];
@@ -78,7 +79,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(sidebar_row(&format!("  {} {name}", index + 1), &count, width, style, count_style));
     }
     let style = if matches!(app.page, Page::Brew(_)) { BADGE } else { Style::new() };
-    lines.push(sidebar_row("  5 Homebrew", "", width, style, style));
+    lines.push(sidebar_row("  6 Homebrew", "", width, style, style));
     let brew = &app.brew;
     let count = |count: Option<usize>| count.map(|count| count.to_string()).unwrap_or_default();
     let outdated = brew.packages.as_ref().map(|packages| packages.iter().filter(|package| package.newer.is_some()).count());
@@ -98,7 +99,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(sidebar_row(&format!("  {marker}{}", page.title()), &count, width, style, count_style));
     }
     let style = if app.page == Page::Settings { BADGE } else { Style::new() };
-    lines.push(sidebar_row("  6 Settings", "", width, style, style));
+    lines.push(sidebar_row("  7 Settings", "", width, style, style));
     frame.render_widget(Paragraph::new(lines), pages_area);
     let Some((total, free)) = app.disk.filter(|(total, _)| *total > 0) else { return };
     let used = 1.0 - free as f64 / total as f64;
@@ -198,12 +199,21 @@ fn draw_files(frame: &mut Frame, app: &App, target: Target, area: Rect) {
         Target::Leftovers => app_total(list),
         _ => vec![Span::styled(format!("{} found   ", items.len()), DIM)],
     };
-    right.push(filter_span(app, &list.filter));
+    right.push(match target {
+        Target::Search if app.editing_filter || !app.query.is_empty() => filter_span(app, &app.query),
+        Target::Search => Span::styled("/ search ", DIM),
+        _ => filter_span(app, &list.filter),
+    });
     spread(frame, head, left, right);
     rule(frame, gap);
     rule(frame, rule_area);
     if list.scanning {
         placeholder(frame, list_area, &format!("{} Scanning...", spinner()));
+        return;
+    }
+    if target == Target::Search && list.items.is_none() {
+        let whole = if app.include_system { "the startup disk" } else { "your home folder, s for the whole disk" };
+        placeholder(frame, list_area, &format!("Press / and type part of a name, then enter. Searches {whole}."));
         return;
     }
     let rows = list.rows();
@@ -690,8 +700,10 @@ fn page_keys(app: &App) -> &'static [(&'static str, &'static str)] {
     match (app.page, app.target()) {
         (Page::Brew(View::Search), _) if app.editing_filter => &[("enter", "search"), ("esc", "clear")],
         (Page::Brew(View::Taps), _) if app.editing_filter => &[("enter", "add"), ("esc", "cancel")],
+        (Page::Search, _) if app.editing_filter => &[("enter", "search"), ("esc", "clear")],
         _ if app.editing_filter => &[("enter", "done"), ("esc", "clear")],
         (_, Some(Target::Leftovers)) => &[("space", "select"), ("enter", "fold"), ("a", "safe only"), ("/", "filter"), ("o", "reveal"), ("esc", "back")],
+        (Page::Search, _) => &[("/", "search"), ("space", "select"), ("enter", "fold"), ("o", "reveal"), ("s", "whole disk")],
         (_, Some(_)) => &[("space", "select"), ("enter", "fold"), ("a", "safe only"), ("/", "filter"), ("o", "reveal")],
         (Page::Apps, _) => &[("↑↓", "move"), ("enter", "open"), ("/", "filter"), ("S", "sort"), ("s", "system files")],
         (Page::Brew(View::Installed), _) => {
@@ -737,7 +749,7 @@ fn draw_help(frame: &mut Frame, app: &App) {
         Page::Brew(View::Search) => keys.extend([("a", "pick every package shown"), ("esc", "clear the picks")]),
         _ => {}
     }
-    keys.extend([("↑ ↓ j k", "move"), ("pgup pgdn g G", "jump"), ("1-6, tab", "switch page")]);
+    keys.extend([("↑ ↓ j k", "move"), ("pgup pgdn g G", "jump"), ("1-7, tab", "switch page")]);
     if !matches!(app.page, Page::Brew(_) | Page::Settings) {
         keys.push(("s", "include system locations"));
     }
